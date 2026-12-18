@@ -180,6 +180,114 @@
       if(persist(next,true)){render();status('記録を復元しました。');}
     } catch(e){status(e instanceof SyntaxError ? 'JSONを読み込めませんでした。記録は変更していません。' : e.message);}
   });
+  // Book photos have their own storage and backup, independent of daily checkmarks.
+  if ('indexedDB' in window) initShelf();
+  else $('shelf-note').textContent='この環境では表紙を保存できません。';
+  function initShelf(){
+    const modal=$('book-dialog'), note=$('shelf-note'), err=$('book-error');
+    let db, books=[], current=null, cover='', serial=0;
+    const actions=['new-book','books-in','books-out'];
+    function busy(value){for(const id of actions)$(id).disabled=value;}
+    busy(true);
+    function fail(){note.textContent='本棚を開けませんでした。端末の保存設定を確認してください。';}
+    let req;
+    try{req=indexedDB.open('oneMinJunior.books.v1',1);}catch{fail();return;}
+    req.onupgradeneeded=()=>req.result.createObjectStore('books',{keyPath:'id'});
+    req.onerror=fail;
+    req.onsuccess=async()=>{
+      db=req.result;
+      db.onversionchange=()=>db.close();
+      try{await refresh();busy(false);}catch{fail();}
+    };
+    function run(mode,fn){
+      return new Promise((resolve,reject)=>{
+        const tx=db.transaction('books',mode);
+        let request;
+        tx.oncomplete=()=>resolve(request?.result);
+        tx.onabort=()=>reject(tx.error);
+        try{request=fn(tx.objectStore('books'));}catch(e){tx.abort();reject(e);}
+      });
+    }
+    const format=k=>k.replaceAll('-','/');
+    async function refresh(){
+      books=await run('readonly',s=>s.getAll());
+      books.sort((a,b)=>b.day.localeCompare(a.day)||b.id.localeCompare(a.id));
+      $('volume').textContent=books.length+'冊';
+      const rows=$('rows');rows.replaceChildren();
+      let row;
+      for(let i=0;i<Math.max(books.length,1);i++){
+        if(i%3===0){row=document.createElement('div');row.className='plank';rows.append(row);}
+        const book=books[i];
+        if(!book){row.innerHTML='<p>読み終わった本の表紙を<br>ここにならべよう。</p>';break;}
+        const b=document.createElement('button'),img=document.createElement('img'),date=document.createElement('time');
+        b.className='spine';img.src=book.cover;img.alt=book.title||'本の表紙';img.loading='lazy';
+        date.dateTime=book.day;date.textContent=format(book.day);
+        b.setAttribute('aria-label',img.alt+'、'+date.textContent+'に読み終わった本を編集');
+        b.append(img,date);b.onclick=()=>edit(book);row.append(b);
+      }
+    }
+    function edit(book){
+      current=book;cover=book?.cover||'';serial++;
+      $('book-name').value=book?.title||'';
+      $('finished').max=C.key();$('finished').value=book?.day||C.key();
+      $('preview').hidden=!cover;if(cover)$('preview').src=cover;
+      $('remove-book').hidden=!book;$('keep').textContent=book?'保存する':'本棚におく';
+      $('keep').disabled=false;err.textContent=note.textContent='';modal.showModal();
+    }
+    $('new-book').onclick=()=>edit(null);
+    $('dismiss').onclick=()=>modal.close();
+    $('choose').onclick=()=>$('photo').click();
+    $('photo').onchange=async e=>{
+      const file=e.target.files[0];e.target.value='';if(!file)return;
+      const token=++serial,url=URL.createObjectURL(file);
+      $('keep').disabled=true;err.textContent='表紙を準備しています…';
+      try{
+        const img=new Image();img.src=url;await img.decode();
+        if(token!==serial)return;
+        const c=document.createElement('canvas'),scale=Math.min(1,640/Math.max(img.naturalWidth,img.naturalHeight));
+        c.width=Math.max(1,Math.round(img.naturalWidth*scale));c.height=Math.max(1,Math.round(img.naturalHeight*scale));
+        const ctx=c.getContext('2d');ctx.fillStyle='#fff';ctx.fillRect(0,0,c.width,c.height);ctx.drawImage(img,0,0,c.width,c.height);
+        const jpeg=c.toDataURL('image/jpeg',.8);
+        if(!jpeg.startsWith('data:image/jpeg;base64,'))throw Error();
+        cover=jpeg;$('preview').src=cover;$('preview').hidden=false;err.textContent='';
+      }catch{if(token===serial)err.textContent='写真を読み込めませんでした。別の写真を選んでね。';}
+      finally{URL.revokeObjectURL(url);if(token===serial)$('keep').disabled=false;}
+    };
+    async function commit(fn){
+      $('keep').disabled=$('remove-book').disabled=true;
+      try{await run('readwrite',fn);modal.close();await refresh();}
+      catch{err.textContent='保存できませんでした。空き容量を確認してね。';}
+      finally{$('keep').disabled=$('remove-book').disabled=false;}
+    }
+    $('book-form').onsubmit=e=>{
+      e.preventDefault();if($('keep').disabled)return;
+      const day=$('finished').value;
+      if(!C.valid(day)||day>C.key()){err.textContent='今日か、それより前の日を選んでね。';return;}
+      const title=$('book-name').value.trim();
+      if(!cover){err.textContent='表紙の写真を選んでね。';return;}
+      const id=current?.id||Date.now()+'-'+Math.random().toString(36).slice(2);
+      commit(s=>s.put({id,day,title,cover}));
+    };
+    $('remove-book').onclick=()=>{if(current&&confirm('この本を本棚からはずしますか？　毎日の記録は残ります。'))commit(s=>s.delete(current.id));};
+    $('books-out').onclick=()=>exportFile(JSON.stringify({app:'1min-junior-books',version:1,books}),'1min-junior-books-'+C.key()+'.json','application/json');
+    $('books-in').onclick=()=>$('shelf-file').click();
+    $('shelf-file').onchange=async e=>{
+      const file=e.target.files[0];e.target.value='';if(!file)return;
+      try{
+        const data=JSON.parse(await file.text());
+        if(data.app!=='1min-junior-books'||data.version!==1||!Array.isArray(data.books))throw Error();
+        const ids=new Set(),list=[];
+        for(const {id,title,day,cover} of data.books){
+          if(typeof id!=='string'||!id||ids.has(id)||typeof title!=='string'||title.length>80||typeof day!=='string'||!C.valid(day)||day>C.key()||typeof cover!=='string'||!/^data:image\/jpeg;base64,\/9j\/[a-zA-Z0-9+/]+=*$/.test(cover))throw Error();
+          const img=new Image();img.src=cover;await img.decode();
+          if(Math.max(img.naturalWidth,img.naturalHeight)>640)throw Error();
+          ids.add(id);list.push({id,title,day,cover});
+        }
+        if(!confirm('本棚の'+books.length+'冊をバックアップの'+list.length+'冊に置きかえますか？　毎日の記録は変わりません。'))return;
+        await run('readwrite',s=>{s.clear();for(const book of list)s.add(book);});await refresh();status('本棚を復元しました。');
+      }catch{status('本棚を復元できませんでした。本棚用のJSONと空き容量を確認してください。');}
+    };
+  }
   function refreshDate(){ if(today!==C.key()){ displayed=C.date(C.key()); displayed.setDate(1); if($('edit-dialog').open)$('edit-dialog').close(); render(); } }
   document.addEventListener('visibilitychange',()=>{if(!document.hidden)refreshDate();});
   window.addEventListener('focus',refreshDate);setInterval(refreshDate,30000);
